@@ -3,10 +3,10 @@
 // each message inside a CONSUMER span and deleting it only on success.
 //
 //	SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/orders \
-//	AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
-//	go run ./examples/sqs-worker
+//	AWS_REGION=us-east-1 go run ./examples/sqs-worker
 //
-// Set AWS_ENDPOINT_URL to point it at LocalStack.
+// Credentials come from the SDK's default chain (environment, shared
+// profile, IMDS, IRSA, ...). Set AWS_ENDPOINT_URL to point it at LocalStack.
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	agent "github.com/last9/go-agent"
@@ -34,7 +35,10 @@ func main() {
 	defer stop()
 
 	queueURL := os.Getenv("SQS_QUEUE_URL")
-	client := newClient()
+	client, err := newClient(ctx)
+	if err != nil {
+		log.Fatalf("load AWS config: %v", err)
+	}
 
 	if _, err := sqsagent.SendMessage(ctx, client, &sqs.SendMessageInput{
 		QueueUrl:    aws.String(queueURL),
@@ -71,22 +75,13 @@ func main() {
 	}
 }
 
-// newClient builds an SQS client from AWS_* environment variables, with
-// otelaws tracing every API call.
-func newClient() *sqs.Client {
-	cfg := aws.Config{
-		Region: os.Getenv("AWS_REGION"),
-		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-			return aws.Credentials{
-				AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
-				SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
-				SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
-			}, nil
-		}),
-	}
-	if endpoint := os.Getenv("AWS_ENDPOINT_URL"); endpoint != "" {
-		cfg.BaseEndpoint = aws.String(endpoint)
+// newClient builds an SQS client from the SDK's default config chain, which
+// also honours AWS_ENDPOINT_URL, with otelaws tracing every API call.
+func newClient(ctx context.Context) (*sqs.Client, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return nil, err
 	}
 	last9aws.InstrumentSDK(&cfg)
-	return sqs.NewFromConfig(cfg)
+	return sqs.NewFromConfig(cfg), nil
 }
