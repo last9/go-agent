@@ -25,6 +25,7 @@ This is the SDK path: works anywhere Go runs — VMs, bare metal, Lambda, local 
 - [MongoDB](#mongodb)
 - [Redis](#redis)
 - [Kafka](#kafka)
+- [SQS](#sqs)
 - [HTTP Client](#http-client)
 - [Log-Trace Correlation](#log-trace-correlation)
 - [Metrics](#metrics)
@@ -472,6 +473,10 @@ rdb := redisagent.NewClusterClient(&redis.ClusterOptions{
 })
 ```
 
+<p>
+Connection-maintenance commands (<code>ping</code>, <code>hello</code>, <code>auth</code>, <code>select</code>, <code>client setname</code>, <code>cluster slots</code>, <code>cluster shards</code>) and dials run in the background without a parent span, so they are not traced by default. Pass <code>redisagent.WithMaintenanceSpans(true)</code> to <code>NewClient</code>, <code>NewClusterClient</code>, <code>Instrument</code> or <code>InstrumentCluster</code> to trace them. Metrics are unaffected.
+</p>
+
 ## Kafka
 
 ### Producer
@@ -506,6 +511,46 @@ consumer.Consume(ctx, []string{"my-topic"}, handler)
 <p>
 Trace context is propagated from producer to consumer automatically. When you receive a message, its context already carries the producer's span as parent.
 </p>
+
+## SQS
+
+`aws.InstrumentSDK` traces each SQS API call. The `sqs` package adds a CONSUMER span per processed message and carries trace context from producer to consumer in message attributes.
+
+### Consumer
+
+```go
+import sqsagent "github.com/last9/go-agent/integrations/sqs"
+
+out, err := client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+    QueueUrl:              &queueURL,
+    MessageAttributeNames: []string{"All"}, // needed to receive the trace context
+})
+
+// One "<queue> process" CONSUMER span per message; use the handler's ctx for downstream calls.
+err = sqsagent.ProcessMessages(ctx, queueURL, out.Messages, func(ctx context.Context, msg types.Message) error {
+    return handle(ctx, msg)
+})
+```
+
+<p>
+A failing handler marks its span as an error; the remaining messages are still processed and the errors are returned joined. The process span links to the producer's span; pass <code>sqsagent.WithParentFromMessage()</code> to make it the parent instead. For a custom loop, use <code>sqsagent.StartProcessSpan(ctx, queueURL, msg)</code> and end the span yourself.
+</p>
+
+### Producer
+
+```go
+_, err := sqsagent.SendMessage(ctx, client, &sqs.SendMessageInput{
+    QueueUrl:    &queueURL,
+    MessageBody: aws.String("hello"),
+})
+// or sqsagent.SendMessageBatch(ctx, client, batchInput)
+```
+
+<p>
+The trace context is added as <code>traceparent</code>/<code>tracestate</code>/<code>baggage</code> String attributes, keeping any keys you set. If that would exceed the SQS limit of 10 message attributes, the message is sent without it and a warning is logged once.
+</p>
+
+See [`examples/sqs-worker`](examples/sqs-worker) for a complete worker.
 
 ## HTTP Client
 
