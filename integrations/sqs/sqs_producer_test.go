@@ -3,6 +3,7 @@ package sqs_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,6 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	last9sqs "github.com/last9/go-agent/integrations/sqs"
 	"github.com/last9/go-agent/tests/testutil"
@@ -25,16 +30,35 @@ import (
 // fakeClient returns an SQS client whose requests never leave the process:
 // an Initialize middleware records the input and returns output directly.
 func fakeClient(captured *any, output any) *sqs.Client {
+	return recordingClient(captured, new(trace.SpanContext), output, nil)
+}
+
+// recordingClient is fakeClient that also records the span active in the
+// API call's context, where otelaws would start its CLIENT span, and fails
+// the call with err when it is not nil.
+func recordingClient(captured *any, callSpan *trace.SpanContext, output any, err error) *sqs.Client {
 	return sqs.New(sqs.Options{
 		Region: "us-east-1",
 		APIOptions: []func(*middleware.Stack) error{func(stack *middleware.Stack) error {
 			return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("capture",
-				func(_ context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+				func(ctx context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
 					*captured = in.Parameters
-					return middleware.InitializeOutput{Result: output}, middleware.Metadata{}, nil
+					*callSpan = trace.SpanContextFromContext(ctx)
+					return middleware.InitializeOutput{Result: output}, middleware.Metadata{}, err
 				}), middleware.Before)
 		}},
 	})
+}
+
+// newGlobalRecorder is newRecorder with the provider also installed
+// globally, where the producer helpers get their tracer from.
+func newGlobalRecorder(t *testing.T) (*tracetest.SpanRecorder, *sdktrace.TracerProvider) {
+	t.Helper()
+	recorder, tp := newRecorder(t)
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	return recorder, tp
 }
 
 func stringAttr(v string) types.MessageAttributeValue {
@@ -42,7 +66,7 @@ func stringAttr(v string) types.MessageAttributeValue {
 }
 
 func TestSendMessage_InjectsTraceContext(t *testing.T) {
-	_, tp := newRecorder(t)
+	_, tp := newGlobalRecorder(t)
 	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
 	defer span.End()
 
@@ -67,14 +91,47 @@ func TestSendMessage_InjectsTraceContext(t *testing.T) {
 	assert.Len(t, in.MessageAttributes, 1, "caller's input must not be mutated")
 }
 
-func TestSendMessage_RoundTripLinksProcessSpanToSender(t *testing.T) {
-	recorder, tp := newRecorder(t)
-	ctx, sender := tp.Tracer("test").Start(context.Background(), "publish")
-	sender.End()
+func TestSendMessage_StartsProducerSpanWithoutActiveSpan(t *testing.T) {
+	recorder, _ := newGlobalRecorder(t)
+
+	var captured any
+	var callSpan trace.SpanContext
+	client := recordingClient(&captured, &callSpan, &sqs.SendMessageOutput{MessageId: aws.String("m-1")}, nil)
+	_, err := last9sqs.SendMessage(context.Background(), client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String("x")})
+	require.NoError(t, err)
+
+	send := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send")
+	testutil.AssertSpanKind(t, send, trace.SpanKindProducer)
+	testutil.AssertSpanAttribute(t, send, "messaging.system", "aws_sqs")
+	testutil.AssertSpanAttribute(t, send, "messaging.destination.name", "orders.fifo")
+	testutil.AssertSpanAttribute(t, send, "messaging.operation.type", "send")
+	testutil.AssertSpanAttribute(t, send, "messaging.operation.name", "send")
+	testutil.AssertSpanAttribute(t, send, "messaging.message.id", "m-1")
+	assert.Equal(t, send.SpanContext(), callSpan, "the API call (otelaws CLIENT span) must be a child of the PRODUCER span")
+
+	traceparent := *captured.(*sqs.SendMessageInput).MessageAttributes["traceparent"].StringValue
+	assert.Contains(t, traceparent, send.SpanContext().SpanID().String())
+}
+
+func TestSendMessage_ProducerSpanIsChildOfCallerSpan(t *testing.T) {
+	recorder, tp := newGlobalRecorder(t)
+	ctx, caller := tp.Tracer("test").Start(context.Background(), "publish")
+
+	var captured any
+	_, err := last9sqs.SendMessage(ctx, fakeClient(&captured, &sqs.SendMessageOutput{}), &sqs.SendMessageInput{QueueUrl: aws.String(queueURL)})
+	require.NoError(t, err)
+	caller.End()
+
+	send := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send")
+	testutil.AssertParentChild(t, testutil.RequireSpanByName(t, recorder.Ended(), "publish"), send)
+}
+
+func TestSendMessage_RoundTripLinksProcessSpanToProducerSpan(t *testing.T) {
+	recorder, tp := newGlobalRecorder(t)
 
 	var captured any
 	client := fakeClient(&captured, &sqs.SendMessageOutput{})
-	_, err := last9sqs.SendMessage(ctx, client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String("x")})
+	_, err := last9sqs.SendMessage(context.Background(), client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String("x")})
 	require.NoError(t, err)
 
 	received := types.Message{MessageId: aws.String("m-1"), MessageAttributes: captured.(*sqs.SendMessageInput).MessageAttributes}
@@ -82,13 +139,27 @@ func TestSendMessage_RoundTripLinksProcessSpanToSender(t *testing.T) {
 		func(context.Context, types.Message) error { return nil }, last9sqs.WithTracerProvider(tp))
 	require.NoError(t, err)
 
+	send := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send")
 	process := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo process")
 	require.Len(t, process.Links(), 1)
-	assert.Equal(t, sender.SpanContext().SpanID(), process.Links()[0].SpanContext.SpanID())
+	assert.Equal(t, send.SpanContext().TraceID(), process.Links()[0].SpanContext.TraceID())
+	assert.Equal(t, send.SpanContext().SpanID(), process.Links()[0].SpanContext.SpanID())
+}
+
+func TestSendMessage_FailedSendMarksProducerSpanError(t *testing.T) {
+	recorder, _ := newGlobalRecorder(t)
+
+	var captured any
+	var callSpan trace.SpanContext
+	client := recordingClient(&captured, &callSpan, nil, errors.New("queue does not exist"))
+	_, err := last9sqs.SendMessage(context.Background(), client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL)})
+	require.Error(t, err)
+
+	testutil.AssertSpanError(t, testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send"))
 }
 
 func TestSendMessage_DoesNotOverwriteCallerKeys(t *testing.T) {
-	_, tp := newRecorder(t)
+	_, tp := newGlobalRecorder(t)
 	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
 	defer span.End()
 
@@ -103,7 +174,7 @@ func TestSendMessage_DoesNotOverwriteCallerKeys(t *testing.T) {
 }
 
 func TestSendMessage_AttributeLimitSkipsInjectionAndWarnsOnce(t *testing.T) {
-	_, tp := newRecorder(t)
+	_, tp := newGlobalRecorder(t)
 	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
 	defer span.End()
 
@@ -137,8 +208,8 @@ func TestSendMessage_AttributeLimitSkipsInjectionAndWarnsOnce(t *testing.T) {
 	assert.Len(t, captured.(*sqs.SendMessageInput).MessageAttributes, 9, "partial injection would break the context")
 }
 
-func TestSendMessageBatch_InjectsIntoEveryEntry(t *testing.T) {
-	_, tp := newRecorder(t)
+func TestSendMessageBatch_InjectsProducerSpanIntoEveryEntry(t *testing.T) {
+	recorder, tp := newGlobalRecorder(t)
 	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
 	defer span.End()
 
@@ -154,18 +225,28 @@ func TestSendMessageBatch_InjectsIntoEveryEntry(t *testing.T) {
 	_, err := last9sqs.SendMessageBatch(ctx, client, in)
 	require.NoError(t, err)
 
+	send := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send")
+	testutil.AssertSpanKind(t, send, trace.SpanKindProducer)
+	testutil.AssertSpanAttribute(t, send, "messaging.operation.type", "send")
+	testutil.AssertSpanAttributeInt(t, send, "messaging.batch.message_count", 2)
+	assert.Equal(t, span.SpanContext().SpanID(), send.Parent().SpanID())
+
 	sent := captured.(*sqs.SendMessageBatchInput)
 	require.Len(t, sent.Entries, 2)
 	for _, e := range sent.Entries {
 		require.Contains(t, e.MessageAttributes, "traceparent", "entry %s", *e.Id)
-		assert.Contains(t, *e.MessageAttributes["traceparent"].StringValue, span.SpanContext().TraceID().String())
+		assert.Contains(t, *e.MessageAttributes["traceparent"].StringValue, send.SpanContext().SpanID().String())
 	}
 	assert.Equal(t, "acme", *sent.Entries[1].MessageAttributes["tenant"].StringValue)
 	assert.Nil(t, in.Entries[0].MessageAttributes, "caller's entries must not be mutated")
 }
 
-func TestSendMessage_NoActiveSpanSendsUnchanged(t *testing.T) {
+func TestSendMessage_WithoutTracingSendsUnchanged(t *testing.T) {
 	newRecorder(t)
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(noop.NewTracerProvider())
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
 	var captured any
 	client := fakeClient(&captured, &sqs.SendMessageOutput{})
 	_, err := last9sqs.SendMessage(context.Background(), client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL)})
