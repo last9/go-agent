@@ -23,8 +23,11 @@ var warnAttributeLimitOnce sync.Once
 // The API call's own span comes from integrations/aws.InstrumentSDK; this
 // function only propagates context, so the consumer's process span can link
 // to (or, with WithParentFromMessage, be a child of) the span active in ctx.
+//
+// Unlike the consumer helpers, it does not auto-start the agent: it only
+// reads the global propagator, and a span in ctx means tracing is already set
+// up. Starting the agent here would also replace a caller's own providers.
 func SendMessage(ctx context.Context, client *sqs.Client, in *sqs.SendMessageInput, optFns ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
-	ensureAgent()
 	if in != nil {
 		withContext := *in
 		withContext.MessageAttributes = injectTraceContext(ctx, in.MessageAttributes)
@@ -35,9 +38,8 @@ func SendMessage(ctx context.Context, client *sqs.Client, in *sqs.SendMessageInp
 
 // SendMessageBatch injects the trace context of ctx into the message
 // attributes of every entry and sends the batch. The caller's input is not
-// modified.
+// modified. Like SendMessage, it does not auto-start the agent.
 func SendMessageBatch(ctx context.Context, client *sqs.Client, in *sqs.SendMessageBatchInput, optFns ...func(*sqs.Options)) (*sqs.SendMessageBatchOutput, error) {
-	ensureAgent()
 	if in != nil {
 		withContext := *in
 		withContext.Entries = make([]types.SendMessageBatchRequestEntry, len(in.Entries))
