@@ -123,15 +123,18 @@ func StartProcessSpan(ctx context.Context, queueURL string, msg types.Message, o
 		trace.WithAttributes(attrs...),
 	}
 	// Clear the caller's span first so a message without trace context is
-	// not mistaken for one sent from the poll loop's span.
-	producerCtx := otel.GetTextMapPropagator().Extract(
+	// not mistaken for one sent from the poll loop's span. The span starts
+	// from the extracted context so the handler also keeps everything else
+	// the propagator restored, such as baggage.
+	extracted := otel.GetTextMapPropagator().Extract(
 		trace.ContextWithSpanContext(ctx, trace.SpanContext{}), messageAttributeCarrier(msg.MessageAttributes))
-	if producer := trace.SpanContextFromContext(producerCtx); producer.IsValid() {
-		if cfg.parentFromMessage {
-			ctx = trace.ContextWithRemoteSpanContext(ctx, producer)
-		} else {
+	if producer := trace.SpanContextFromContext(extracted); producer.IsValid() && cfg.parentFromMessage {
+		ctx = extracted
+	} else {
+		if producer.IsValid() {
 			spanOpts = append(spanOpts, trace.WithLinks(trace.Link{SpanContext: producer}))
 		}
+		ctx = trace.ContextWithSpan(extracted, trace.SpanFromContext(ctx))
 	}
 
 	return cfg.tracerProvider.Tracer(instrumentationName).Start(ctx, queue+" process", spanOpts...)
