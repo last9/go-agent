@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -107,6 +108,45 @@ func TestProcessMessages_WithParentFromMessage(t *testing.T) {
 	assert.Equal(t, producer.SpanContext().TraceID(), process.SpanContext().TraceID())
 	assert.Equal(t, producer.SpanContext().SpanID(), process.Parent().SpanID())
 	assert.Empty(t, process.Links())
+}
+
+func TestProcessMessages_PropagatesBaggageToHandler(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []last9sqs.Option
+	}{
+		{"link to producer", nil},
+		{"parent from message", []last9sqs.Option{last9sqs.WithParentFromMessage()}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder, tp := newRecorder(t)
+			member, err := baggage.NewMember("tenant", "acme")
+			require.NoError(t, err)
+			bag, err := baggage.New(member)
+			require.NoError(t, err)
+			producerCtx, producer := tp.Tracer("test").Start(baggage.ContextWithBaggage(context.Background(), bag), "producer")
+			producer.End()
+			pollCtx, poll := tp.Tracer("test").Start(context.Background(), "poll")
+
+			var tenant string
+			err = last9sqs.ProcessMessages(pollCtx, queueURL, []types.Message{messageFrom(producerCtx, "m-1")},
+				func(ctx context.Context, _ types.Message) error {
+					tenant = baggage.FromContext(ctx).Member("tenant").Value()
+					return nil
+				}, append(tt.opts, last9sqs.WithTracerProvider(tp))...)
+			require.NoError(t, err)
+			poll.End()
+
+			assert.Equal(t, "acme", tenant)
+			process := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo process")
+			wantParent := poll.SpanContext().SpanID()
+			if len(tt.opts) > 0 {
+				wantParent = producer.SpanContext().SpanID()
+			}
+			assert.Equal(t, wantParent, process.Parent().SpanID())
+		})
+	}
 }
 
 func TestProcessMessages_MessageWithoutTraceContextHasNoLink(t *testing.T) {
