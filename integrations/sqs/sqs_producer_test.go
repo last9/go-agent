@@ -1,0 +1,174 @@
+package sqs_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/smithy-go/middleware"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
+	last9sqs "github.com/last9/go-agent/integrations/sqs"
+	"github.com/last9/go-agent/tests/testutil"
+)
+
+// fakeClient returns an SQS client whose requests never leave the process:
+// an Initialize middleware records the input and returns output directly.
+func fakeClient(captured *any, output any) *sqs.Client {
+	return sqs.New(sqs.Options{
+		Region: "us-east-1",
+		APIOptions: []func(*middleware.Stack) error{func(stack *middleware.Stack) error {
+			return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("capture",
+				func(_ context.Context, in middleware.InitializeInput, _ middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+					*captured = in.Parameters
+					return middleware.InitializeOutput{Result: output}, middleware.Metadata{}, nil
+				}), middleware.Before)
+		}},
+	})
+}
+
+func stringAttr(v string) types.MessageAttributeValue {
+	return types.MessageAttributeValue{DataType: aws.String("String"), StringValue: aws.String(v)}
+}
+
+func TestSendMessage_InjectsTraceContext(t *testing.T) {
+	_, tp := newRecorder(t)
+	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
+	defer span.End()
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageOutput{MessageId: aws.String("m-1")})
+	in := &sqs.SendMessageInput{
+		QueueUrl:          aws.String(queueURL),
+		MessageBody:       aws.String("hello"),
+		MessageAttributes: map[string]types.MessageAttributeValue{"tenant": stringAttr("acme")},
+	}
+
+	out, err := last9sqs.SendMessage(ctx, client, in)
+	require.NoError(t, err)
+	assert.Equal(t, "m-1", *out.MessageId)
+
+	sent := captured.(*sqs.SendMessageInput)
+	attrs := sent.MessageAttributes
+	assert.Equal(t, "acme", *attrs["tenant"].StringValue)
+	require.Contains(t, attrs, "traceparent")
+	assert.Equal(t, "String", *attrs["traceparent"].DataType)
+	assert.Contains(t, *attrs["traceparent"].StringValue, span.SpanContext().TraceID().String())
+	assert.Len(t, in.MessageAttributes, 1, "caller's input must not be mutated")
+}
+
+func TestSendMessage_RoundTripLinksProcessSpanToSender(t *testing.T) {
+	recorder, tp := newRecorder(t)
+	ctx, sender := tp.Tracer("test").Start(context.Background(), "publish")
+	sender.End()
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageOutput{})
+	_, err := last9sqs.SendMessage(ctx, client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String("x")})
+	require.NoError(t, err)
+
+	received := types.Message{MessageId: aws.String("m-1"), MessageAttributes: captured.(*sqs.SendMessageInput).MessageAttributes}
+	err = last9sqs.ProcessMessages(context.Background(), queueURL, []types.Message{received},
+		func(context.Context, types.Message) error { return nil }, last9sqs.WithTracerProvider(tp))
+	require.NoError(t, err)
+
+	process := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo process")
+	require.Len(t, process.Links(), 1)
+	assert.Equal(t, sender.SpanContext().SpanID(), process.Links()[0].SpanContext.SpanID())
+}
+
+func TestSendMessage_DoesNotOverwriteCallerKeys(t *testing.T) {
+	_, tp := newRecorder(t)
+	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
+	defer span.End()
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageOutput{})
+	_, err := last9sqs.SendMessage(ctx, client, &sqs.SendMessageInput{
+		QueueUrl:          aws.String(queueURL),
+		MessageAttributes: map[string]types.MessageAttributeValue{"traceparent": stringAttr("caller-value")},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "caller-value", *captured.(*sqs.SendMessageInput).MessageAttributes["traceparent"].StringValue)
+}
+
+func TestSendMessage_AttributeLimitSkipsInjectionAndWarnsOnce(t *testing.T) {
+	_, tp := newRecorder(t)
+	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
+	defer span.End()
+
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	full := map[string]types.MessageAttributeValue{}
+	for i := 0; i < 10; i++ {
+		full[fmt.Sprintf("k%d", i)] = stringAttr("v")
+	}
+	nine := map[string]types.MessageAttributeValue{}
+	for i := 0; i < 9; i++ {
+		nine[fmt.Sprintf("k%d", i)] = stringAttr("v")
+	}
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageOutput{})
+	for range 2 {
+		_, err := last9sqs.SendMessage(ctx, client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageAttributes: full})
+		require.NoError(t, err)
+		assert.Len(t, captured.(*sqs.SendMessageInput).MessageAttributes, 10)
+		assert.NotContains(t, captured.(*sqs.SendMessageInput).MessageAttributes, "traceparent")
+	}
+	assert.Equal(t, 1, strings.Count(logs.String(), "message attribute limit"), "warns once: %s", logs.String())
+
+	// At 9 attributes traceparent fits, but traceparent+baggage would not.
+	bag := otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier{"baggage": "user=alice"})
+	_, err := last9sqs.SendMessage(bag, client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageAttributes: nine})
+	require.NoError(t, err)
+	assert.Len(t, captured.(*sqs.SendMessageInput).MessageAttributes, 9, "partial injection would break the context")
+}
+
+func TestSendMessageBatch_InjectsIntoEveryEntry(t *testing.T) {
+	_, tp := newRecorder(t)
+	ctx, span := tp.Tracer("test").Start(context.Background(), "publish")
+	defer span.End()
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageBatchOutput{})
+	in := &sqs.SendMessageBatchInput{
+		QueueUrl: aws.String(queueURL),
+		Entries: []types.SendMessageBatchRequestEntry{
+			{Id: aws.String("1"), MessageBody: aws.String("a")},
+			{Id: aws.String("2"), MessageBody: aws.String("b"), MessageAttributes: map[string]types.MessageAttributeValue{"tenant": stringAttr("acme")}},
+		},
+	}
+	_, err := last9sqs.SendMessageBatch(ctx, client, in)
+	require.NoError(t, err)
+
+	sent := captured.(*sqs.SendMessageBatchInput)
+	require.Len(t, sent.Entries, 2)
+	for _, e := range sent.Entries {
+		require.Contains(t, e.MessageAttributes, "traceparent", "entry %s", *e.Id)
+		assert.Contains(t, *e.MessageAttributes["traceparent"].StringValue, span.SpanContext().TraceID().String())
+	}
+	assert.Equal(t, "acme", *sent.Entries[1].MessageAttributes["tenant"].StringValue)
+	assert.Nil(t, in.Entries[0].MessageAttributes, "caller's entries must not be mutated")
+}
+
+func TestSendMessage_NoActiveSpanSendsUnchanged(t *testing.T) {
+	newRecorder(t)
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageOutput{})
+	_, err := last9sqs.SendMessage(context.Background(), client, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL)})
+	require.NoError(t, err)
+	assert.Empty(t, captured.(*sqs.SendMessageInput).MessageAttributes)
+}
