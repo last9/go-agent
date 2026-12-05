@@ -53,6 +53,8 @@ func main() {
 			MaxNumberOfMessages:   10,
 			WaitTimeSeconds:       20,
 			MessageAttributeNames: []string{"All"},
+			// Needed for messaging.aws.sqs.message_group_id on FIFO queues.
+			MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameAll},
 		})
 		if err != nil {
 			log.Printf("receive: %v", err)

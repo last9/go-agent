@@ -524,6 +524,8 @@ import sqsagent "github.com/last9/go-agent/integrations/sqs"
 out, err := client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
     QueueUrl:              &queueURL,
     MessageAttributeNames: []string{"All"}, // needed to receive the trace context
+    // needed for messaging.aws.sqs.message_group_id on FIFO queues
+    MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameAll},
 })
 
 // One "<queue> process" CONSUMER span per message; use the handler's ctx for downstream calls.
@@ -534,6 +536,10 @@ err = sqsagent.ProcessMessages(ctx, queueURL, out.Messages, func(ctx context.Con
 
 <p>
 A failing handler marks its span as an error; the remaining messages are still processed and the errors are returned joined. The process span links to the producer's span; pass <code>sqsagent.WithParentFromMessage()</code> to make it the parent instead. For a custom loop, use <code>sqsagent.StartProcessSpan(ctx, queueURL, msg)</code> and end the span yourself.
+</p>
+
+<p>
+The process and send spans use <code>messaging.system=aws_sqs</code> (OpenTelemetry semconv); the otelaws API-call spans report <code>AmazonSQS</code>, which comes from upstream otelaws.
 </p>
 
 ### Producer
