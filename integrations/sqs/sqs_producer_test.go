@@ -241,6 +241,28 @@ func TestSendMessageBatch_InjectsProducerSpanIntoEveryEntry(t *testing.T) {
 	assert.Nil(t, in.Entries[0].MessageAttributes, "caller's entries must not be mutated")
 }
 
+func TestSendMessageBatch_PartialFailureMarksProducerSpanError(t *testing.T) {
+	recorder, _ := newGlobalRecorder(t)
+
+	var captured any
+	client := fakeClient(&captured, &sqs.SendMessageBatchOutput{
+		Successful: []types.SendMessageBatchResultEntry{{Id: aws.String("1"), MessageId: aws.String("m-1")}},
+		Failed:     []types.BatchResultErrorEntry{{Id: aws.String("2"), Code: aws.String("InvalidParameterValue"), SenderFault: true}},
+	})
+	_, err := last9sqs.SendMessageBatch(context.Background(), client, &sqs.SendMessageBatchInput{
+		QueueUrl: aws.String(queueURL),
+		Entries: []types.SendMessageBatchRequestEntry{
+			{Id: aws.String("1"), MessageBody: aws.String("a")},
+			{Id: aws.String("2"), MessageBody: aws.String("b")},
+		},
+	})
+	require.NoError(t, err, "SQS reports per-entry failures with a nil error")
+
+	send := testutil.RequireSpanByName(t, recorder.Ended(), "orders.fifo send")
+	testutil.AssertSpanError(t, send)
+	assert.Equal(t, "1 of 2 messages failed", send.Status().Description)
+}
+
 func TestSendMessage_WithoutTracingSendsUnchanged(t *testing.T) {
 	newRecorder(t)
 	previous := otel.GetTracerProvider()
