@@ -2,6 +2,7 @@ package sqs
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 
@@ -53,8 +54,9 @@ func SendMessage(ctx context.Context, client *sqs.Client, in *sqs.SendMessageInp
 
 // SendMessageBatch sends the batch inside one "<queue name> send" PRODUCER
 // span and injects that span's context into the message attributes of every
-// entry. The caller's input is not modified. Like SendMessage, it does not
-// auto-start the agent.
+// entry. The caller's input is not modified. The span's status is Error if
+// the call fails or any entry is returned in Failed. Like SendMessage, it
+// does not auto-start the agent.
 func SendMessageBatch(ctx context.Context, client *sqs.Client, in *sqs.SendMessageBatchInput, optFns ...func(*sqs.Options)) (*sqs.SendMessageBatchOutput, error) {
 	if in == nil {
 		return client.SendMessageBatch(ctx, in, optFns...)
@@ -72,6 +74,9 @@ func SendMessageBatch(ctx context.Context, client *sqs.Client, in *sqs.SendMessa
 	out, err := client.SendMessageBatch(ctx, &withContext, optFns...)
 	if err != nil {
 		recordSendError(span, err)
+	} else if out != nil && len(out.Failed) > 0 {
+		// SQS reports rejected entries in Failed with HTTP 200 and a nil error.
+		recordSendError(span, fmt.Errorf("%d of %d messages failed", len(out.Failed), len(in.Entries)))
 	}
 	return out, err
 }

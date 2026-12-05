@@ -553,7 +553,7 @@ _, err := sqsagent.SendMessage(ctx, client, &sqs.SendMessageInput{
 ```
 
 <p>
-Each call runs in a <code>&lt;queue&gt; send</code> PRODUCER span (one per batch for <code>SendMessageBatch</code>), a child of the span in <code>ctx</code> if there is one and the parent of the otelaws <code>SQS.SendMessage</code> span. Its context is added as <code>traceparent</code>/<code>tracestate</code>/<code>baggage</code> String attributes, keeping any keys you set, so the consumer's process span links to it. If that would exceed the SQS limit of 10 message attributes, the message is sent without it and a warning is logged once.
+Each call runs in a <code>&lt;queue&gt; send</code> PRODUCER span (one per batch for <code>SendMessageBatch</code>, marked Error if any entry comes back in <code>Failed</code>), a child of the span in <code>ctx</code> if there is one and the parent of the otelaws <code>SQS.SendMessage</code> span. Its context is added as <code>traceparent</code>/<code>tracestate</code>/<code>baggage</code> String attributes, keeping any keys you set, so the consumer's process span links to it. If that would exceed the SQS limit of 10 message attributes, the message is sent without it and a warning is logged once.
 </p>
 
 See [`examples/sqs-worker`](examples/sqs-worker) for a complete worker.
