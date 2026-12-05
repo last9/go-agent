@@ -474,7 +474,7 @@ rdb := redisagent.NewClusterClient(&redis.ClusterOptions{
 ```
 
 <p>
-Connection-maintenance commands (<code>ping</code>, <code>hello</code>, <code>auth</code>, <code>select</code>, <code>client setname</code>, <code>cluster slots</code>, <code>cluster shards</code>) and dials run in the background without a parent span, so they are not traced by default. Pass <code>redisagent.WithMaintenanceSpans(true)</code> to <code>NewClient</code>, <code>NewClusterClient</code>, <code>Instrument</code> or <code>InstrumentCluster</code> to trace them. Metrics are unaffected.
+Connection-maintenance commands (<code>ping</code>, <code>hello</code>, <code>auth</code>, <code>select</code>, <code>client setname</code>, <code>cluster slots</code>, <code>cluster shards</code>) and dials run in the background without a parent span, so they are not traced by default. To trace them, pass <code>redisagent.WithMaintenanceSpans(true)</code> to the <code>WithOptions</code> variant of each helper: <code>NewClientWithOptions</code>, <code>NewClusterClientWithOptions</code>, <code>InstrumentWithOptions</code> or <code>InstrumentClusterWithOptions</code>. Metrics are unaffected.
 </p>
 
 ## Kafka

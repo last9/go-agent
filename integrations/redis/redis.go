@@ -60,7 +60,13 @@ func tracingSetup(opts []Option) ([]redisotel.TracingOption, redis.Hook) {
 //
 //	// Use normally - commands are traced if instrumentation succeeded
 //	err = rdb.Set(ctx, "key", "value", 0).Err()
-func NewClient(opts *redis.Options, instrumentationOpts ...Option) (*redis.Client, error) {
+func NewClient(opts *redis.Options) (*redis.Client, error) {
+	return NewClientWithOptions(opts)
+}
+
+// NewClientWithOptions is NewClient with instrumentation options, such as
+// WithMaintenanceSpans.
+func NewClientWithOptions(opts *redis.Options, instrumentationOpts ...Option) (*redis.Client, error) {
 	client := redis.NewClient(opts)
 	err := setupInstrumentation(client, instrumentationOpts)
 	if err != nil {
@@ -82,7 +88,13 @@ func NewClient(opts *redis.Options, instrumentationOpts ...Option) (*redis.Clien
 //	    log.Printf("Warning: Redis cluster instrumentation failed: %v", err)
 //	}
 //	defer rdb.Close()
-func NewClusterClient(opts *redis.ClusterOptions, instrumentationOpts ...Option) (*redis.ClusterClient, error) {
+func NewClusterClient(opts *redis.ClusterOptions) (*redis.ClusterClient, error) {
+	return NewClusterClientWithOptions(opts)
+}
+
+// NewClusterClientWithOptions is NewClusterClient with instrumentation
+// options, such as WithMaintenanceSpans.
+func NewClusterClientWithOptions(opts *redis.ClusterOptions, instrumentationOpts ...Option) (*redis.ClusterClient, error) {
 	client := redis.NewClusterClient(opts)
 	err := setupClusterInstrumentation(client, instrumentationOpts)
 	if err != nil {
@@ -98,12 +110,24 @@ func NewClusterClient(opts *redis.ClusterOptions, instrumentationOpts ...Option)
 //
 //	rdb := redis.NewClient(opts)
 //	redis.Instrument(rdb)
-func Instrument(client *redis.Client, opts ...Option) error {
+func Instrument(client *redis.Client) error {
+	return InstrumentWithOptions(client)
+}
+
+// InstrumentWithOptions is Instrument with instrumentation options, such as
+// WithMaintenanceSpans.
+func InstrumentWithOptions(client *redis.Client, opts ...Option) error {
 	return setupInstrumentation(client, opts)
 }
 
 // InstrumentCluster adds Last9 instrumentation to an existing Redis cluster client.
-func InstrumentCluster(client *redis.ClusterClient, opts ...Option) error {
+func InstrumentCluster(client *redis.ClusterClient) error {
+	return InstrumentClusterWithOptions(client)
+}
+
+// InstrumentClusterWithOptions is InstrumentCluster with instrumentation
+// options, such as WithMaintenanceSpans.
+func InstrumentClusterWithOptions(client *redis.ClusterClient, opts ...Option) error {
 	return setupClusterInstrumentation(client, opts)
 }
 

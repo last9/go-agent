@@ -29,7 +29,7 @@ func newClient(t *testing.T, opts ...last9redis.Option) (*goredis.Client, *trace
 		_ = tp.Shutdown(context.Background())
 	})
 
-	client, err := last9redis.NewClient(&goredis.Options{
+	client, err := last9redis.NewClientWithOptions(&goredis.Options{
 		Addr:       "redis.invalid:6379",
 		MaxRetries: -1,
 		Dialer: func(context.Context, string, string) (net.Conn, error) {
