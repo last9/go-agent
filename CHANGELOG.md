@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`integrations/sqs`** — `ProcessMessages`/`StartProcessSpan` wrap each received message in a `<queue> process` CONSUMER span (`messaging.system=aws_sqs`, destination, operation, message id, FIFO group id) that links to the producer's span, or parents it with `WithParentFromMessage()`. `SendMessage`/`SendMessageBatch` start a `<queue> send` PRODUCER span and inject its context into message attributes, skipping injection with a one-time warning when it would exceed the 10-attribute limit.
+
+### Changed
+- **`integrations/redis`** — connection-maintenance commands (`ping`, `hello`, `auth`, `select`, `client setname`, `cluster slots`, `cluster shards`) and dials no longer produce spans by default; they ran without a parent and became separate root traces. Restore them with `WithMaintenanceSpans(true)` via the new `NewClientWithOptions`, `NewClusterClientWithOptions`, `InstrumentWithOptions` and `InstrumentClusterWithOptions`; existing helper signatures are unchanged.
+
 ## [0.4.2] - 2026-07-07
 
 ### Added

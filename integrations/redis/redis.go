@@ -8,7 +8,38 @@ import (
 
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel"
 )
+
+// Option customises the Redis instrumentation.
+type Option func(*config)
+
+type config struct {
+	maintenanceSpans bool
+}
+
+// WithMaintenanceSpans controls spans for connection-maintenance commands
+// (ping, hello, auth, select, client setname, cluster slots, cluster shards)
+// and connection dials. They are off by default: they run in the background
+// without a parent span and would each become a separate root trace.
+func WithMaintenanceSpans(enabled bool) Option {
+	return func(c *config) { c.maintenanceSpans = enabled }
+}
+
+// tracingSetup returns the redisotel options for opts and, unless maintenance
+// spans are enabled, the hook that must be added before the redisotel hook
+// so it can mark maintenance commands first.
+func tracingSetup(opts []Option) ([]redisotel.TracingOption, redis.Hook) {
+	var c config
+	for _, opt := range opts {
+		opt(&c)
+	}
+	if c.maintenanceSpans {
+		return nil, nil
+	}
+	provider := suppressingTracerProvider{TracerProvider: otel.GetTracerProvider()}
+	return []redisotel.TracingOption{redisotel.WithTracerProvider(provider)}, maintenanceHook{}
+}
 
 // NewClient creates a new Redis client with Last9 instrumentation.
 // Returns both the client and any instrumentation error.
@@ -30,8 +61,14 @@ import (
 //	// Use normally - commands are traced if instrumentation succeeded
 //	err = rdb.Set(ctx, "key", "value", 0).Err()
 func NewClient(opts *redis.Options) (*redis.Client, error) {
+	return NewClientWithOptions(opts)
+}
+
+// NewClientWithOptions is NewClient with instrumentation options, such as
+// WithMaintenanceSpans.
+func NewClientWithOptions(opts *redis.Options, instrumentationOpts ...Option) (*redis.Client, error) {
 	client := redis.NewClient(opts)
-	err := setupInstrumentation(client)
+	err := setupInstrumentation(client, instrumentationOpts)
 	if err != nil {
 		log.Printf("[Last9 Agent] Warning: Failed to instrument Redis client: %v (client still usable)", err)
 	}
@@ -52,8 +89,14 @@ func NewClient(opts *redis.Options) (*redis.Client, error) {
 //	}
 //	defer rdb.Close()
 func NewClusterClient(opts *redis.ClusterOptions) (*redis.ClusterClient, error) {
+	return NewClusterClientWithOptions(opts)
+}
+
+// NewClusterClientWithOptions is NewClusterClient with instrumentation
+// options, such as WithMaintenanceSpans.
+func NewClusterClientWithOptions(opts *redis.ClusterOptions, instrumentationOpts ...Option) (*redis.ClusterClient, error) {
 	client := redis.NewClusterClient(opts)
-	err := setupClusterInstrumentation(client)
+	err := setupClusterInstrumentation(client, instrumentationOpts)
 	if err != nil {
 		log.Printf("[Last9 Agent] Warning: Failed to instrument Redis cluster client: %v (client still usable)", err)
 	}
@@ -68,17 +111,33 @@ func NewClusterClient(opts *redis.ClusterOptions) (*redis.ClusterClient, error) 
 //	rdb := redis.NewClient(opts)
 //	redis.Instrument(rdb)
 func Instrument(client *redis.Client) error {
-	return setupInstrumentation(client)
+	return InstrumentWithOptions(client)
+}
+
+// InstrumentWithOptions is Instrument with instrumentation options, such as
+// WithMaintenanceSpans.
+func InstrumentWithOptions(client *redis.Client, opts ...Option) error {
+	return setupInstrumentation(client, opts)
 }
 
 // InstrumentCluster adds Last9 instrumentation to an existing Redis cluster client.
 func InstrumentCluster(client *redis.ClusterClient) error {
-	return setupClusterInstrumentation(client)
+	return InstrumentClusterWithOptions(client)
+}
+
+// InstrumentClusterWithOptions is InstrumentCluster with instrumentation
+// options, such as WithMaintenanceSpans.
+func InstrumentClusterWithOptions(client *redis.ClusterClient, opts ...Option) error {
+	return setupClusterInstrumentation(client, opts)
 }
 
 // setupInstrumentation configures tracing for a Redis client
-func setupInstrumentation(client *redis.Client) error {
-	if err := redisotel.InstrumentTracing(client); err != nil {
+func setupInstrumentation(client *redis.Client, opts []Option) error {
+	tracingOpts, hook := tracingSetup(opts)
+	if hook != nil {
+		client.AddHook(hook)
+	}
+	if err := redisotel.InstrumentTracing(client, tracingOpts...); err != nil {
 		return fmt.Errorf("failed to instrument Redis tracing: %w", err)
 	}
 
@@ -91,8 +150,15 @@ func setupInstrumentation(client *redis.Client) error {
 }
 
 // setupClusterInstrumentation configures tracing for a Redis cluster client
-func setupClusterInstrumentation(client *redis.ClusterClient) error {
-	if err := redisotel.InstrumentTracing(client); err != nil {
+func setupClusterInstrumentation(client *redis.ClusterClient, opts []Option) error {
+	tracingOpts, hook := tracingSetup(opts)
+	if hook != nil {
+		// Registered before redisotel's hooks so it runs first, on the
+		// cluster client and on every node client it creates.
+		client.AddHook(hook)
+		client.OnNewNode(func(node *redis.Client) { node.AddHook(hook) })
+	}
+	if err := redisotel.InstrumentTracing(client, tracingOpts...); err != nil {
 		return fmt.Errorf("failed to instrument Redis cluster tracing: %w", err)
 	}
 
