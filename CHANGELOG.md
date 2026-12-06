@@ -7,16 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Added
 - **`integrations/sqs`** — `ProcessMessages`/`StartProcessSpan` wrap each received message in a `<queue> process` CONSUMER span (`messaging.system=aws_sqs`, destination, operation, message id, FIFO group id) that links to the producer's span, or parents it with `WithParentFromMessage()`. `SendMessage`/`SendMessageBatch` start a `<queue> send` PRODUCER span and inject its context into message attributes, skipping injection with a one-time warning when it would exceed the 10-attribute limit.
 
 ### Changed
 - **`integrations/redis`** — connection-maintenance commands (`ping`, `hello`, `auth`, `select`, `client setname`, `cluster slots`, `cluster shards`) and dials no longer produce spans by default; they ran without a parent and became separate root traces. Restore them with `WithMaintenanceSpans(true)` via the new `NewClientWithOptions`, `NewClusterClientWithOptions`, `InstrumentWithOptions` and `InstrumentClusterWithOptions`; existing helper signatures are unchanged.
+- Bumped `github.com/gorilla/websocket` from 1.5.1 to 1.5.3 and `github.com/go-viper/mapstructure/v2` from 2.2.1 to 2.4.0.
 
-## [0.4.2] - 2026-07-07
+## [0.5.0] - 2026-07-07
 
 ### Added
 - **`instrumentation/gqlgen`** — operation-level OTel instrumentation for `99designs/gqlgen` GraphQL servers. One INTERNAL span per query/mutation with `graphql.operation.name`/`graphql.operation.type` attributes; raw query document text and raw GraphQL error messages are opt-in via `Config.IncludeQueryDocument` (default `false`). GraphQL-level errors (HTTP 200 with a populated `errors` array) set span status `Error` plus `graphql.error.count`/`error.type`. Field-level resolver spans and subscriptions are not instrumented.
+
+### Changed
+- Bumped `google.golang.org/protobuf` from 1.34.2 to 1.36.6.
+- Bumped `github.com/containerd/containerd` from 1.7.15 to 1.7.33.
+
+## [0.4.2] - 2026-06-16
+
+### Fixed
+- **`instrumentation/httpcapture`** — the capturing response writer now implements `http.Hijacker`, `http.Flusher` and `http.Pusher` when the underlying writer does. Before, wrapping a handler with body capture enabled broke WebSocket upgrades and streaming responses.
 
 ## [0.4.1] - 2026-06-10
 
@@ -99,7 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `testutil` package: mock OTLP collector, span assertions, context helpers.
 - Docker Compose setup for integration tests (Postgres, MySQL, Redis, Kafka).
 
-[Unreleased]: https://github.com/last9/go-agent/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/last9/go-agent/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/last9/go-agent/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/last9/go-agent/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/last9/go-agent/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/last9/go-agent/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/last9/go-agent/compare/v0.3.1...v0.4.0

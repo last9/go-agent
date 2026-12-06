@@ -32,7 +32,7 @@ jobs:
 
           # First released version heading (skip Unreleased).
           version="$(
-            perl -ne 'if(/^## \\[(\\d+\\.\\d+\\.\\d+)\\]/){print $1; exit}' CHANGELOG.md
+            perl -ne 'if(/^## \[(\d+\.\d+\.\d+)\]/){print $1; exit}' CHANGELOG.md
           )"
 
           if [[ -z "${version}" ]]; then
